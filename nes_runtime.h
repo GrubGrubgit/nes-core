@@ -75,24 +75,24 @@ uint64_t nmi_ord = 0;
 #define GAME_ON_NMI_ENTRY() do {} while (0)
 #endif
 /* WR $2000 mid-vblank NMI re-enable fire (HW truth; default 1). The NG
-   tracer model has edge-only NMI (no re-enable fire), so w_ng.h sets 0
+   tracer model has edge-only NMI (no re-enable fire), so the NG wrapper (ng-recomp/tools/lift/runtime.h) sets 0
    as LEGACY until the boot storm is proven to survive HW truth. */#ifndef GAME_2000_REENABLE
 #define GAME_2000_REENABLE 1
 #endif
 /* WR $4015 applies the DMC enable/disable effect at WR time (default 1).
    NG lifted banks call dmc_apply_4015() directly from the STA site (+3c,
-   Mesen-anchored), so w_ng.h sets 0 to avoid double application. */
+   Mesen-anchored), so the NG wrapper (ng-recomp/tools/lift/runtime.h) sets 0 to avoid double application. */
 #ifndef GAME_4015_WR_APPLY
 #define GAME_4015_WR_APPLY 1
 #endif
 /* Strobe-reload value for the P2 latch (default 0 = HW open-bus, like BM/JTS
    as-shipped). Old FQ/NG reloaded P2 with the live P1 byte (tracer quirk);
-   w_ng.h sets 1 as LEGACY until proven irrelevant. */
+   the NG wrapper (ng-recomp/tools/lift/runtime.h) sets 1 as LEGACY until proven irrelevant. */
 #ifndef GAME_STROBE_LATCH2
 #define GAME_STROBE_LATCH2 0
 #endif
 /* $6000-$7FFF SRAM gated by MMC CHR0 bit4 (default 1 = BM/FQ/JTS as-shipped).
-   Old NG accessed SRAM unconditionally, so w_ng.h sets 0 as LEGACY. */
+   Old NG accessed SRAM unconditionally, so the NG wrapper (ng-recomp/tools/lift/runtime.h) sets 0 as LEGACY. */
 #ifndef GAME_SRAM_GATE
 #define GAME_SRAM_GATE 1
 #endif
