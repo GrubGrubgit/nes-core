@@ -9,6 +9,10 @@
 // Game-hook contract (all optional unless noted; defaults are the
 // Mesen-faithful behavior):
 //   GAME_ID                 required: short game tag for diagnostics.
+//   GAME_TIMEBASE           required: 0=flat-240 (BM), 1=flat-wrap (FQ/JTS),
+//                           2=oddeven (NG). Kill task: all games to 2.
+//   GAME_2002_CLEAR         $2002 read clears vblank (HW truth; default 1).
+//                           0 selects the ack scheme (NG legacy).
 //   GAME_DMC_BIAS           added to DMC first-due/grid anchors (default 0).
 //   GAME_DMC_FIRE_OK(a)     extra fire gate on a $4016/$4017/$4015 read
 //                           (default 1). LEGACY use only.
@@ -17,6 +21,8 @@
 //   GAME_PAD16_OVERRIDE()   returns >=0 to override the $4016 data bit,
 //                           -1 for normal path (default -1).
 //   GAME_ON_PAD_READ()      called on every $4016 data read (default no-op).
+//   GAME_ON_NMI_ENTRY()     called once per fired NMI, after tas_entry_fn
+//                           (default no-op).
 //   GAME_ON_STROBE(v)       called on $4016 strobe-assert (default no-op).
 //   GAME_DMC_SKIP_SERVICE() when nonzero, dmc_service() returns immediately
 //                           (default 0). LEGACY use only.
@@ -64,6 +70,9 @@ uint64_t nmi_ord = 0;
 #ifndef GAME_ON_PAD_READ
 #define GAME_ON_PAD_READ() do {} while (0)
 #endif
+#ifndef GAME_ON_NMI_ENTRY
+#define GAME_ON_NMI_ENTRY() do {} while (0)
+#endif
 /* ---- MMC1 serial control (all four ports are MMC1; verified NG header
    mapper 1 + mmc_shift model). ---- */
 int mmc_shift = 0, mmc_count = 0;
@@ -87,16 +96,29 @@ uint8_t pad_latch1, pad_latch2;
 static inline void setZN(uint8_t v) {
     P = (uint8_t)((P & 0x7D) | (v == 0 ? 0x02 : 0) | (v & 0x80));
 }
-/* ---- frame model: NTSC odd/even walls, Mesen-measured power-on phase ----
-   Wall k>=1 (odd) runs 29780c, even walls 29781c from WALL0_END; wall0 =
-   [0,27282) is the runt with no VBLANK; first VBLANK at abs 54790
-   (frame1 fc 27508). VBLANK_START (27508) <-> scan 241. */
+/* ---- frame model (selected by GAME_TIMEBASE) ----
+   0 = flat 29781c walls, snap at scan 240 (BM legacy);
+   1 = flat 29781c walls, snap at wrap 260->-1 (FQ/JTS legacy);
+   2 = NTSC odd/even walls, Mesen-measured power-on phase (NG):
+       wall k>=1 (odd) runs 29780c, even walls 29781c from WALL0_END;
+       wall0 = [0,27282) is the runt with no VBLANK; first VBLANK at
+       abs 54790 (frame1 fc 27508).
+   VBLANK_START (27508) <-> scan 241 in all schemes. The unification
+   task is to move every game to 2 and delete the flag. */
+#ifndef GAME_TIMEBASE
+#error "GAME_TIMEBASE required: 0=flat-240 (BM), 1=flat-wrap (FQ/JTS), 2=oddeven (NG)"
+#endif
+#ifndef GAME_2002_CLEAR
+#define GAME_2002_CLEAR 1
+#endif
+#define CYCLES_PER_FRAME 29781
 #define WALL_LEN_ODD 29780
 #define WALL_LEN_EVEN 29781
 #define WALL_PAIR (29780 + 29781)
 #define VBLANK_START (27508)
 #define WALL0_END 27282
 #define SPRITE0_CYCLE 6200
+#if GAME_TIMEBASE == 2
 static inline uint64_t wall_of(uint64_t c) {
     if (c < (uint64_t)WALL0_END) return 0;
     { uint64_t t = c - (uint64_t)WALL0_END;
@@ -112,16 +134,36 @@ static inline uint64_t fc_of(uint64_t c) {
       if (r < (uint64_t)WALL_LEN_ODD) return r;
       return r - (uint64_t)WALL_LEN_ODD; }
 }
+#else
+static inline uint64_t wall_of(uint64_t c) {
+    return c / (uint64_t)CYCLES_PER_FRAME;
+}
+static inline uint64_t fc_of(uint64_t c) {
+    return c % (uint64_t)CYCLES_PER_FRAME;
+}
+#endif
 static uint64_t wall_no = 0;
 static uint64_t pad_wall = 0;
 static uint64_t vbl_ack_wall = (uint64_t)-1; static uint64_t ppu_mclk = 0; static uint64_t mcpu_clk = 108; static uint64_t synced_cyc = 9; static int ppu_scan = -1; static int ppu_dot = 340; static uint32_t ppu_frame = 1; static uint8_t vblank_on = 0; static uint8_t cpu_nmi = 0; static uint8_t cpu_nmi_prev = 0; static uint8_t need_nmi = 0; static uint8_t vbl_prev = 0; static uint8_t frame_pad = 0; static uint8_t presnap2_ram[2048]; static uint64_t presnap2_cyc; static uint8_t presnap2_S, presnap2_P, presnap2_A, presnap2_X, presnap2_Y; static uint16_t presnap2_pc; static uint64_t presnap2_wall = (uint64_t)-1; static int presnap2_scan, presnap2_dot; static uint8_t presnap2_vbl; static uint8_t polled_pad = 0; static uint8_t nmi_pad_frozen = 0; static uint64_t last_poll_cyc = 9; static uint64_t max_poll_gap = 0; static const char *max_gap_site = "none"; static uint64_t max_gap_wall = 0; static uint64_t max_gap_cyc = 0;
 static uint8_t vbl_flag_ack = 0;
+static uint8_t prevent_vbl = 0;
+static uint64_t w2000_cyc = 0; static uint8_t w2000_old = 0; static int w2000_has = 0; static int w2000_done = 1;
+static inline void presnap_now(void) {
+    int _pi; presnap2_wall = wall_no; presnap2_cyc = cycles; for (_pi = 0; _pi < 2048; _pi++) presnap2_ram[_pi] = ram[_pi]; presnap2_S = S; presnap2_P = P; presnap2_A = A; presnap2_X = X; presnap2_Y = Y; presnap2_pc = nmi_pc; presnap2_scan = ppu_scan; presnap2_dot = ppu_dot; presnap2_vbl = vblank_on;
+}
+#if GAME_TIMEBASE == 2
 static inline int in_vblank_raw(void) {
     return (fc_of(cycles)) >= (uint64_t)VBLANK_START;
 }
+#else
+static inline int in_vblank_raw(void) {
+    return (cycles % CYCLES_PER_FRAME) >= (uint64_t)VBLANK_START;
+}
+#endif
 static inline __attribute__((unused)) int in_vblank(void) {
     return in_vblank_raw() && (wall_no != vbl_ack_wall);
 }
+#if GAME_TIMEBASE == 2
 static inline void ppu_step(void) {
     if (ppu_dot < 340) {
         ppu_dot++;
@@ -139,10 +181,42 @@ static inline void ppu_step(void) {
     } else {
         ppu_dot = 0;
         ppu_scan++;
-        if (ppu_scan > 260) { ppu_scan = -1; wall_no++; ppu_frame++; pad_wall = wall_no - 1; { int _pi; presnap2_wall = wall_no; presnap2_cyc = cycles; for (_pi = 0; _pi < 2048; _pi++) presnap2_ram[_pi] = ram[_pi]; presnap2_S = S; presnap2_P = P; presnap2_A = A; presnap2_X = X; presnap2_Y = Y; presnap2_pc = nmi_pc; presnap2_scan = ppu_scan; presnap2_dot = ppu_dot; presnap2_vbl = vblank_on; } }
+        if (ppu_scan > 260) { ppu_scan = -1; wall_no++; ppu_frame++; pad_wall = wall_no - 1; presnap_now(); }
         if (pad_sample_fn && !in_nmi) polled_pad = pad_sample_fn(wall_no);
     }
 }
+#else
+static inline void ppu_step(void) {
+    if (ppu_dot < 340) {
+        ppu_dot++;
+        if (ppu_scan < 240) {
+            if (ppu_scan == -1) {
+                if (ppu_dot == 1) { vblank_on = 0; cpu_nmi = 0; }
+                else if (ppu_dot == 339 && (ppu_frame & 1) && (reg2001 & 0x18)) { ppu_dot = 340; }
+            }
+        } else if (ppu_scan == 241 && ppu_dot == 1) {
+            /* $2000-vs-vblank race (BM battle-tested): a write landing in
+               the 4c window before this dot takes effect one entry late. */
+            if (!prevent_vbl) { vblank_on = 1; { uint8_t eff2000 = reg2000; uint64_t setM = ppu_mclk + 4; if (w2000_has && setM > w2000_cyc * 12ULL && setM <= (w2000_cyc + 4) * 12ULL) eff2000 = w2000_old; if (eff2000 & 0x80) { cpu_nmi = 1; } } }
+            prevent_vbl = 0;
+        }
+    } else {
+        ppu_dot = 0;
+        ppu_scan++;
+        if (ppu_scan > 260) { ppu_scan = -1;
+#if GAME_TIMEBASE == 1
+            wall_no++; ppu_frame++; pad_wall = wall_no - 1; presnap_now();
+#endif
+        }
+#if GAME_TIMEBASE == 0
+        else if (ppu_scan == 240) { wall_no++; ppu_frame++; pad_wall = wall_no - 1; presnap_now(); } else if (ppu_scan == 241) { if (pad_sample_fn) polled_pad = pad_sample_fn(wall_no); }
+#else
+        else if (ppu_scan == 241) { if (pad_sample_fn) polled_pad = pad_sample_fn(wall_no); }
+#endif
+    }
+    if (!w2000_done && (ppu_mclk + 4) >= (w2000_cyc + 4) * 12ULL) { w2000_done = 1; if ((reg2000 & 0x80) && vblank_on) { cpu_nmi = 1; } }
+}
+#endif
 static inline void dmc_service(uint16_t a);
 static inline void dmc_advance(uint64_t target);
 static inline void sync_dots(void) {
@@ -387,10 +461,7 @@ static inline uint64_t sprite0_hit_cycle(void) {
    to the read, no double-clock, like Mesen). */
 static uint8_t dmc_reg4010 = 0, dmc_reg4012 = 0, dmc_reg4013 = 0;
 static uint8_t dmc_enabled = 0, dmc_loop = 0;
-static uint64_t dmc_end_cycle = 0;
 static uint16_t dmc_cur_addr = 0; static uint16_t dmc_bytes_left = 0;
-static uint64_t dmc_last_fetch_cyc = 0;
-static uint16_t dmc_last_fetch_addr = 0;
 static uint64_t dmc_pend_cyc = 0;
 static uint64_t dmc_grid_cyc = 0;
 static int dmc_steal_on = 1;
@@ -399,8 +470,7 @@ static uint16_t dmc_period = 427, dmc_timer = 427;
 static uint8_t dmc_bits = 8, dmc_buf_empty = 1;
 static int dmc_need_init = 0, dmc_xfer_pending = 0;
 static uint64_t dmc_clk_prev = 0;
-static uint64_t dmc_tick_count = 0;
-static inline void dmc_clock_tick(void) { dmc_tick_count++;
+static inline void dmc_clock_tick(void) {
     if (--dmc_bits == 0) {
         dmc_bits = 8;
         if (!dmc_buf_empty) { dmc_buf_empty = 1; if (dmc_bytes_left > 0) dmc_xfer_pending = 1; }
@@ -447,7 +517,6 @@ static inline void dmc_service(uint16_t a) {
             if (_in == 0x4016) { if (pad_pos1 < 8) pad_pos1++; }
             if (_in == 0x4017) { if (pad_pos2 < 8) pad_pos2++; } }
         dmc_buf_empty = 0; dmc_xfer_pending = 0;
-        dmc_last_fetch_addr = dmc_cur_addr; dmc_last_fetch_cyc = cycles;
         dmc_cur_addr++; if (dmc_cur_addr == 0) dmc_cur_addr = 0x8000;
         dmc_bytes_left--; if (dmc_bytes_left == 0) { if (dmc_loop) { dmc_bytes_left = (uint16_t)(((uint64_t)dmc_reg4013 * 16u + 1u) & 0xFFFFu); dmc_cur_addr = (uint16_t)(0xC000u | ((uint16_t)dmc_reg4012 << 6)); } else dmc_enabled = 0; }
         sync_dots();
@@ -462,9 +531,7 @@ static inline void dmc_apply_4015(uint8_t v) {
     if (v & 0x10) {
         if (dmc_bytes_left == 0) {
             uint64_t _bytes = (uint64_t)dmc_reg4013 * 16u + 1u;
-            int _rate = DMC_RATE_CYC[dmc_reg4010 & 0x0F];
             dmc_loop = (dmc_reg4010 & 0x40) ? 1 : 0;
-            dmc_end_cycle = cycles + _bytes * 8u * (uint64_t)_rate;
             dmc_enabled = 1;
             dmc_cur_addr = (uint16_t)(0xC000u | ((uint16_t)dmc_reg4012 << 6));
             dmc_bytes_left = (uint16_t)(_bytes & 0xFFFFu);
@@ -486,6 +553,18 @@ static uint8_t RD(uint16_t a) { sync_dots();
     if (a < 0x4000) {
         int r = a & 7;
         if (r == 2) {
+#if GAME_2002_CLEAR
+            /* HW-faithful: read clears the vblank flag (and can suppress a
+               same-dot vblank entry). Kill task: prove NG's boot storm
+               survives this and delete the ack scheme. */
+            uint8_t v = 0;
+            if (vblank_on) { v |= 0x80; }
+            ppu_latch = 0;
+            sc_latch = 0;
+            if (ppu_scan == 241 && ppu_dot == 0) { prevent_vbl = 1; }
+            vblank_on = 0;
+            cpu_nmi = 0;
+#else
             uint8_t v = 0;
             { uint64_t _fc = fc_of(cycles);
             if (vblank_on && !vbl_flag_ack) { v |= 0x80; }
@@ -493,6 +572,7 @@ static uint8_t RD(uint16_t a) { sync_dots();
             ppu_latch = 0;
             sc_latch = 0;
             vbl_flag_ack = 1;
+#endif
             ppu_openbus = (uint8_t)((ppu_openbus & 0x1F) | (v & 0xE0));
             return (uint8_t)(v | (ppu_openbus & 0x1F));
         }
@@ -549,7 +629,10 @@ static void WR(uint16_t a, uint8_t v) { sync_dots(); dmc_poll();
         int r = a & 7;
         ppu_openbus = v;
         if (r == 0) {
+            w2000_old = reg2000; w2000_cyc = cycles; w2000_has = 1; w2000_done = 0;
             reg2000 = v; ppu_ev_push(0, v, 0);
+            if (!(v & 0x80)) { cpu_nmi = 0; }
+            else if (vblank_on) { cpu_nmi = 1; }
         }
         else if (r == 1) { reg2001 = v; ppu_ev_push(1, v, 0); }
         else if (r == 3) oam_addr = v;
