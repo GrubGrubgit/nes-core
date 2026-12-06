@@ -47,6 +47,7 @@ const char *uw_callee;
 uint64_t cycles;
 uint16_t _cycpp;
 uint16_t nmi_pc;
+uint64_t nmi_next_edge;
 int nmi_armed;
 int in_nmi;
 void (*nmi_fire_fn)(void);
@@ -72,6 +73,28 @@ uint64_t nmi_ord = 0;
 #endif
 #ifndef GAME_ON_NMI_ENTRY
 #define GAME_ON_NMI_ENTRY() do {} while (0)
+#endif
+/* WR $2000 mid-vblank NMI re-enable fire (HW truth; default 1). The NG
+   tracer model has edge-only NMI (no re-enable fire), so w_ng.h sets 0
+   as LEGACY until the boot storm is proven to survive HW truth. */#ifndef GAME_2000_REENABLE
+#define GAME_2000_REENABLE 1
+#endif
+/* WR $4015 applies the DMC enable/disable effect at WR time (default 1).
+   NG lifted banks call dmc_apply_4015() directly from the STA site (+3c,
+   Mesen-anchored), so w_ng.h sets 0 to avoid double application. */
+#ifndef GAME_4015_WR_APPLY
+#define GAME_4015_WR_APPLY 1
+#endif
+/* Strobe-reload value for the P2 latch (default 0 = HW open-bus, like BM/JTS
+   as-shipped). Old FQ/NG reloaded P2 with the live P1 byte (tracer quirk);
+   w_ng.h sets 1 as LEGACY until proven irrelevant. */
+#ifndef GAME_STROBE_LATCH2
+#define GAME_STROBE_LATCH2 0
+#endif
+/* $6000-$7FFF SRAM gated by MMC CHR0 bit4 (default 1 = BM/FQ/JTS as-shipped).
+   Old NG accessed SRAM unconditionally, so w_ng.h sets 0 as LEGACY. */
+#ifndef GAME_SRAM_GATE
+#define GAME_SRAM_GATE 1
 #endif
 /* ---- MMC1 serial control (all four ports are MMC1; verified NG header
    mapper 1 + mmc_shift model). ---- */
@@ -219,6 +242,7 @@ static inline void ppu_step(void) {
 #endif
 static inline void dmc_service(uint16_t a);
 static inline void dmc_advance(uint64_t target);
+#if GAME_TIMEBASE == 2
 static inline void sync_dots(void) {
     if (cycles != synced_cyc) {
         synced_cyc = cycles;
@@ -233,11 +257,25 @@ static inline void sync_dots(void) {
             if (_w != wall_no) { wall_no = _w; pad_wall = wall_no - 1;
               if (pad_sample_fn && !in_nmi) polled_pad = pad_sample_fn(wall_no);
               ppu_frame++;
-              { int _pi; presnap2_wall = wall_no; presnap2_cyc = cycles; for (_pi = 0; _pi < 2048; _pi++) presnap2_ram[_pi] = ram[_pi]; presnap2_S = S; presnap2_P = P; presnap2_A = A; presnap2_X = X; presnap2_Y = Y; presnap2_pc = nmi_pc; presnap2_scan = ppu_scan; presnap2_dot = ppu_dot; presnap2_vbl = vblank_on; } } } } }
+              presnap_now(); } } } }
 }
+#else
+static inline void sync_dots(void) {
+    if (cycles != synced_cyc) {
+        dmc_advance(cycles);
+        mcpu_clk += (cycles - synced_cyc) * 12ULL;
+        synced_cyc = cycles;
+        uint64_t target = mcpu_clk - 1;
+        while (ppu_mclk + 4 <= target) { ppu_step(); ppu_mclk += 4; }
+        if (cpu_nmi && !cpu_nmi_prev) { need_nmi = 1; }
+        cpu_nmi_prev = cpu_nmi;
+    }
+}
+#endif
 static inline void nmi_poll(const char *site);
 static void nmi_fire_now(uint64_t frame, const char *site) {
     if (tas_entry_fn) tas_entry_fn();
+    GAME_ON_NMI_ENTRY();
     frame_pad = pad_sample_fn ? pad_sample_fn(wall_no) : 0; pad_bits = frame_pad; nmi_pad_frozen = frame_pad;
     nmi_ord++;
     { uint8_t sP = P;
@@ -275,7 +313,7 @@ static inline void nmi_poll(const char *site) {
     last_poll_cyc = cycles;
     sync_dots();
     dmc_service(0xFFFF);
-    if (wall_no != presnap2_wall) { int _pi; presnap2_wall = wall_no; presnap2_cyc = cycles; for (_pi = 0; _pi < 2048; _pi++) presnap2_ram[_pi] = ram[_pi]; presnap2_S = S; presnap2_P = P; presnap2_A = A; presnap2_X = X; presnap2_Y = Y; presnap2_pc = nmi_pc; presnap2_scan = ppu_scan; presnap2_dot = ppu_dot; presnap2_vbl = vblank_on; }
+    if (wall_no != presnap2_wall) { presnap_now(); }
     if (in_nmi) return;
     if (need_nmi) {
         need_nmi = 0;
@@ -323,6 +361,10 @@ PpuEv ppu_ev[PPU_EV_MAX];
 unsigned ppu_ev_head = 0;
 unsigned ppu_ev_ovf = 0;
 unsigned ppu_ev_total = 0;
+/* app-owned cursors over the ring (NG replay renderer: last-drained head
+   + render count). Written by the app, never by WR/push. */
+unsigned ppu_ev_last = 0;
+unsigned ppu_ev_renders = 0;
 uint8_t b_reg2000 = 0, b_reg2001 = 0, b_scx = 0, b_scy = 0;
 uint8_t b_chr0 = 0, b_chr1 = 0, b_ctrl = 0x0C;
 static inline int ppu_ev_scan(void) {
@@ -344,6 +386,10 @@ static inline void ppu_ev_reset(void) { ppu_ev_head = 0; }
 typedef struct { uint16_t a; uint8_t v; uint8_t _r; uint32_t c; } ApuEv;
 ApuEv apu_ring[256];
 int apu_head;
+/* app-visible write counters (NG status readout; zeroed by the app each
+   frame after sampling). Incremented in WR()/MMC paths below. */
+uint32_t dbg_ppu_w2000 = 0, dbg_ppu_w2001 = 0, dbg_ppu_w2005 = 0;
+uint32_t dbg_mmc_commit = 0;
 /* ---- pixel-accurate sprite0 hit (OAM0 vs BG overlap) ----
    First visible scanline where sprite 0 has an opaque pixel over an
    opaque BG pixel (x 0..255, left-clip honored, 8x8/8x16, H/V flip,
@@ -353,6 +399,8 @@ int apu_head;
 static int spr0_cache_scan = -2;
 static uint64_t spr0_cache_wall = (uint64_t)-1;
 static uint8_t spr0_cache_key[11];
+/* harness-visible hit-accounting (NG TAS harness log line). */
+static uint64_t spr0_n_computed = 0, spr0_n_fallback = 0;
 static inline int sprite0_bg_opaque(int xx, int yy) {
   int mir = mmc_ctrl & 3;
   int base = reg2000 & 3;
@@ -447,7 +495,8 @@ static inline int sprite0_hit_scan(void) {
 }
 static inline uint64_t sprite0_hit_cycle(void) {
   int s = sprite0_hit_scan();
-  if (s < 0) return (uint64_t)SPRITE0_CYCLE;
+  if (s < 0) { spr0_n_fallback++; return (uint64_t)SPRITE0_CYCLE; }
+  spr0_n_computed++;
   return (uint64_t)((((uint64_t)(s + 1) * 341u) + 2u) / 3u);
 }
 /* ---- DMC sample-fetch hijack (Mesen-faithful) ----
@@ -501,13 +550,17 @@ static inline int dmc_active_now(void) { return dmc_bytes_left > 0; }
 #define GAME_ON_STROBE(v) do {} while (0)
 #endif
 static inline void dmc_service(uint16_t a) {
-    if (GAME_DMC_SKIP_SERVICE()) return;
+    /* NG LEGACY skip applies to sentinel (pure-register) servicing only;
+       real reads in the window still service (they are hijack points). */
+    if (a == 0xFFFF && GAME_DMC_SKIP_SERVICE()) return;
     if (dmc_steal_on && dmc_enabled && dmc_bytes_left > 0 && dmc_xfer_pending) {
         GAME_DMC_READ_ADJUST(a);
         uint64_t _rc = cycles;
         if (_rc < dmc_pend_cyc) return;
         int _exact = ((_rc - dmc_pend_cyc) == 5u);
-        unsigned _add = 1 + (((_rc & 1u) == 0u) ? 2 : 3); cycles += _add; sync_dots();
+        /* OAM-DMA short steal (Mesen-validated NG model): a fetch hijacking
+           one of the 256 sprite byte-reads steals 1-2c, not the usual 3-4c. */
+        unsigned _add = in_oam_dma ? (1u + (unsigned)(_rc & 1u)) : (1 + (((_rc & 1u) == 0u) ? 2 : 3)); cycles += _add; sync_dots();
         if (_exact && GAME_DMC_FIRE_OK(a) && (a == 0x4016 || a == 0x4017)) {
             if ((dmc_cur_addr & 0x1Fu) != (a & 0x1Fu)) { if (a == 0x4016) { if (pad_pos1 < 8) pad_pos1++; } else { if (pad_pos2 < 8) pad_pos2++; } }
             { uint16_t _in = (uint16_t)(0x4000u | (dmc_cur_addr & 0x1Fu));
@@ -616,7 +669,7 @@ static uint8_t RD(uint16_t a) { sync_dots();
         if (pad_pos2 < 8) return (uint8_t)(((pad_latch2 >> (pad_pos2++)) & 1) | 0x40);
         return 0x40;
     }
-    if (a >= 0x6000) return (chr0 & 0x10) ? 0 : wram[a - 0x6000];
+    if (a >= 0x6000) return (GAME_SRAM_GATE && (chr0 & 0x10)) ? 0 : wram[a - 0x6000];
     return 0;
 }
 /* Harness-assigned flag (engine --wrtrace). Declared here so generated
@@ -630,14 +683,14 @@ static void WR(uint16_t a, uint8_t v) { sync_dots(); dmc_poll();
         ppu_openbus = v;
         if (r == 0) {
             w2000_old = reg2000; w2000_cyc = cycles; w2000_has = 1; w2000_done = 0;
-            reg2000 = v; ppu_ev_push(0, v, 0);
+            reg2000 = v; ppu_ev_push(0, v, 0); dbg_ppu_w2000++;
             if (!(v & 0x80)) { cpu_nmi = 0; }
-            else if (vblank_on) { cpu_nmi = 1; }
+            else if (vblank_on && GAME_2000_REENABLE) { cpu_nmi = 1; }
         }
-        else if (r == 1) { reg2001 = v; ppu_ev_push(1, v, 0); }
+        else if (r == 1) { reg2001 = v; ppu_ev_push(1, v, 0); dbg_ppu_w2001++; }
         else if (r == 3) oam_addr = v;
         else if (r == 4) oam[oam_addr++] = v;
-        else if (r == 5) { if (!sc_latch) scx = v; else scy = v; sc_latch ^= 1; ppu_ev_push(2, scx, scy); }
+        else if (r == 5) { if (!sc_latch) scx = v; else scy = v; sc_latch ^= 1; ppu_ev_push(2, scx, scy); dbg_ppu_w2005++; }
         else if (r == 6) { if (!ppu_latch) ppu_addr = (uint16_t)((uint16_t)v << 8) | (ppu_addr & 0xFF); else ppu_addr = (uint16_t)(ppu_addr & 0xFF00) | v; ppu_latch ^= 1; }
         else if (r == 7) { ppu_memwrite(ppu_addr, v); ppu_addr += (reg2000 & 4) ? 32 : 1; }
         return;
@@ -653,7 +706,7 @@ static void WR(uint16_t a, uint8_t v) { sync_dots(); dmc_poll();
     if (a == 0x4016) {
         if (v & 1) {
             pad_pos1 = 0; pad_pos2 = 0;
-            if (pad_sample_fn) { uint8_t live = in_nmi ? nmi_pad_frozen : polled_pad; pad_latch1 = live; pad_latch2 = 0; pad_bits = live; }
+            if (pad_sample_fn) { uint8_t live = in_nmi ? nmi_pad_frozen : polled_pad; pad_latch1 = live; pad_latch2 = GAME_STROBE_LATCH2 ? live : 0; pad_bits = live; }
             else { pad_latch1 = 0; pad_latch2 = 0; }
             GAME_ON_STROBE(v);
         }
@@ -665,7 +718,7 @@ static void WR(uint16_t a, uint8_t v) { sync_dots(); dmc_poll();
         if (a == 0x4010) { dmc_reg4010 = v; dmc_period = (uint16_t)(DMC_RATE_CYC[v & 0x0F] - 1); }
         else if (a == 0x4012) dmc_reg4012 = v;
         else if (a == 0x4013) dmc_reg4013 = v;
-        else if (a == 0x4015) dmc_apply_4015(v);
+        else if (a == 0x4015) { if (GAME_4015_WR_APPLY) dmc_apply_4015(v); }
         { int _ah = apu_head & 255;
         apu_ring[_ah].a = a; apu_ring[_ah].v = v;
         apu_ring[_ah].c = (uint32_t)(cycles & 0xFFFFFFFFu);
@@ -673,7 +726,7 @@ static void WR(uint16_t a, uint8_t v) { sync_dots(); dmc_poll();
     }
     if (a < 0x4020) return;
     if (a < 0x6000) return;
-    if (a < 0x8000) { if (!(chr0 & 0x10)) wram[a - 0x6000] = v; return; }
+    if (a < 0x8000) { if (!(GAME_SRAM_GATE && (chr0 & 0x10))) wram[a - 0x6000] = v; return; }
     if (v & 0x80) { mmc_count = 0; mmc_ctrl |= 0x0C; swbank = prg[0]; return; }
     mmc_shift = ((v & 1) << 4) | (mmc_shift >> 1);
     if (++mmc_count == 5) {
@@ -684,6 +737,7 @@ static void WR(uint16_t a, uint8_t v) { sync_dots(); dmc_poll();
         else if (reg == 3) swbank = prg[mmc_shift & 7];
         mmc_count = 0;
         mmc_shift = 0;
+        dbg_mmc_commit++;
     }
     return;
 }

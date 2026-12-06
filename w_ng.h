@@ -12,6 +12,14 @@
 #define GAME_ID "ng"
 #define GAME_TIMEBASE 2
 #define GAME_2002_CLEAR 0
+/* LEGACY: tracer edge-only NMI (no mid-vblank re-enable fire) + STA-site
+   $4015 application (lift banks call dmc_apply_4015 directly) + P2 latch
+   reloaded with the live P1 byte (tracer quirk). */
+#define GAME_2000_REENABLE 0
+#define GAME_4015_WR_APPLY 0
+#define GAME_STROBE_LATCH2 1
+#define GAME_SRAM_GATE 0
+#include <stdint.h>
 /* ---- (1) harness state ---- */
 uint8_t *tas_pads = 0;
 uint64_t tas_n = 0;
@@ -53,6 +61,9 @@ static inline int ng_pad16_ov(void);
     if (nmi_ord == 37684) if (a == 0x4016) if (e824_cnt == 5) dmc_pend_cyc -= 1; \
 } while (0)
 #define GAME_PAD16_OVERRIDE() (ng_pad16_ov())
+/* Count exactly like the old runtime: only position-advancing reads
+   (pad_pos1 < 8 at read time); over-reads past bit 7 do not advance e824,
+   or the FIRE_OK gate (e824<=8) mis-fires. */
 #define GAME_ON_PAD_READ() do { if (pad_pos1 < 8) e824_cnt++; } while (0)
 /* LEGACY-CAL: stale poll2 latch (Mesen reverts our clean-agree at 4 NMIs). */
 #define GAME_ON_STROBE(v) do { \

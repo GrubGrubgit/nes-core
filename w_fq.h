@@ -8,5 +8,8 @@
 #define GAME_2002_CLEAR 1
 static int b5_unwind = 0;
 static int b6_tailchain = 0;
+/* reset-site flags referenced by the enhance adapter (shared idiom). */
+static int trim_L6CD = 0;
+static int trim_8C00 = 0;
 #include "../../../nes-core/nes_runtime.h"
 #endif
