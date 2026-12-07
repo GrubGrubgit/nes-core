@@ -122,11 +122,14 @@ static inline void setZN(uint8_t v) {
 /* ---- frame model (selected by GAME_TIMEBASE) ----
    0 = flat 29781c walls, snap at scan 240 (BM legacy);
    1 = flat 29781c walls, snap at wrap 260->-1 (FQ/JTS legacy);
-   2 = NTSC odd/even walls, Mesen-measured power-on phase (NG):
-       wall k>=1 (odd) runs 29780c, even walls 29781c from WALL0_END;
-       wall0 = [0,27282) is the runt with no VBLANK; first VBLANK at
-       abs 54790 (frame1 fc 27508).
-   VBLANK_START (27508) <-> scan 241 in all schemes. The unification
+   2 = NTSC odd/even walls, Mesen-faithful power-on (NG):
+       wall0 = [0,29781): full first frame, no skip (render off at its
+       scan -1, Mesen PPU Reset starts scan -1/dot 340, frameCount 1).
+       walls k>=1: odd walls 29781c (even frameCount, full), even walls
+       29780c (odd frameCount + render on from F3, 1-dot skip).
+       Every wall's VBLANK at fc 27394 (Mesen scan 241/cyc 1: 82183 PPU
+       cycles = 27394.33 cpu; MESNMI = vblank+7 entry cycles exactly).
+   VBLANK_START (27394) <-> Mesen scan 241 in all schemes. The unification
    task is to move every game to 2 and delete the flag. */
 #ifndef GAME_TIMEBASE
 #error "GAME_TIMEBASE required: 0=flat-240 (BM), 1=flat-wrap (FQ/JTS), 2=oddeven (NG)"
@@ -135,11 +138,11 @@ static inline void setZN(uint8_t v) {
 #define GAME_2002_CLEAR 1
 #endif
 #define CYCLES_PER_FRAME 29781
-#define WALL_LEN_ODD 29780
-#define WALL_LEN_EVEN 29781
-#define WALL_PAIR (29780 + 29781)
-#define VBLANK_START (27508)
-#define WALL0_END 27282
+#define WALL_LEN_ODD 29781
+#define WALL_LEN_EVEN 29780
+#define WALL_PAIR (29781 + 29780)
+#define VBLANK_START (27394)
+#define WALL0_END 29781
 #define SPRITE0_CYCLE 6200
 #if GAME_TIMEBASE == 2
 static inline uint64_t wall_of(uint64_t c) {
@@ -167,7 +170,7 @@ static inline uint64_t fc_of(uint64_t c) {
 #endif
 static uint64_t wall_no = 0;
 static uint64_t pad_wall = 0;
-static uint64_t vbl_ack_wall = (uint64_t)-1; static uint64_t ppu_mclk = 0; static uint64_t mcpu_clk = 108; static uint64_t synced_cyc = 9; static int ppu_scan = -1; static int ppu_dot = 340; static uint32_t ppu_frame = 1; static uint8_t vblank_on = 0; static uint8_t cpu_nmi = 0; static uint8_t cpu_nmi_prev = 0; static uint8_t need_nmi = 0; static uint8_t vbl_prev = 0; static uint8_t frame_pad = 0; static uint8_t presnap2_ram[2048]; static uint64_t presnap2_cyc; static uint8_t presnap2_S, presnap2_P, presnap2_A, presnap2_X, presnap2_Y; static uint16_t presnap2_pc; static uint64_t presnap2_wall = (uint64_t)-1; static int presnap2_scan, presnap2_dot; static uint8_t presnap2_vbl; static uint8_t polled_pad = 0; static uint8_t nmi_pad_frozen = 0; static uint64_t last_poll_cyc = 9; static uint64_t max_poll_gap = 0; static const char *max_gap_site = "none"; static uint64_t max_gap_wall = 0; static uint64_t max_gap_cyc = 0;
+static uint64_t vbl_ack_wall = (uint64_t)-1; static uint64_t ppu_mclk = 0; static uint64_t mcpu_clk = 108; static uint64_t synced_cyc = 9; static int ppu_scan = -1; static int ppu_dot = 340; static uint32_t ppu_frame = 1; static uint8_t vblank_on = 0; static uint64_t vbl_clear_wall = (uint64_t)-1; static uint8_t cpu_nmi = 0; static uint8_t cpu_nmi_prev = 0; static uint8_t need_nmi = 0; static uint8_t vbl_prev = 0; static uint8_t frame_pad = 0; static uint8_t presnap2_ram[2048]; static uint64_t presnap2_cyc; static uint8_t presnap2_S, presnap2_P, presnap2_A, presnap2_X, presnap2_Y; static uint16_t presnap2_pc; static uint64_t presnap2_wall = (uint64_t)-1; static int presnap2_scan, presnap2_dot; static uint8_t presnap2_vbl; static uint8_t polled_pad = 0; static uint8_t nmi_pad_frozen = 0; static uint64_t last_poll_cyc = 9; static uint64_t max_poll_gap = 0; static const char *max_gap_site = "none"; static uint64_t max_gap_wall = 0; static uint64_t max_gap_cyc = 0;
 static uint8_t vbl_flag_ack = 0;
 static uint8_t prevent_vbl = 0;
 static uint64_t w2000_cyc = 0; static uint8_t w2000_old = 0; static int w2000_has = 0; static int w2000_done = 1;
@@ -242,13 +245,20 @@ static inline void ppu_step(void) {
 #endif
 static inline void dmc_service(uint16_t a);
 static inline void dmc_advance(uint64_t target);
+static inline void dmc_span(uint16_t nrmask);
+static uint16_t dmc_span_nrmask;
 #if GAME_TIMEBASE == 2
 static inline void sync_dots(void) {
     if (cycles != synced_cyc) {
         synced_cyc = cycles;
         dmc_advance(cycles);
         { uint64_t _fc = fc_of(cycles);
-          uint8_t _vb = (_fc >= (uint64_t)VBLANK_START);
+          uint64_t _w0 = wall_of(cycles);
+          uint8_t _vb = (_fc >= (uint64_t)VBLANK_START) && (_w0 != vbl_clear_wall);
+          /* F23 REVERTED 2026-12-06: edge+1 (VBLANK_START+1) tested worse:
+             mespoll fires 4/8exact -> 2/8exact; poll-bus -1(exact) -> +1(2c late).
+             Level fire at first checkpoint >= V stands (per-insn polls give
+             insn-end granularity already). */
           if (_vb && !vbl_prev && (reg2000 & 0x80)) { need_nmi = 1; }
           if (_vb && !vbl_prev) vbl_flag_ack = 0;
           vbl_prev = _vb;
@@ -283,9 +293,9 @@ static void nmi_fire_now(uint64_t frame, const char *site) {
       in_nmi = 1;
       cycles += 1; sync_dots(); dmc_service(0xFFFF);
       cycles += 1; sync_dots(); dmc_service(0xFFFF);
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
+      dmc_span(1); cycles += 1; sync_dots(); dmc_service(0xFFFF);
+      dmc_span(1); cycles += 1; sync_dots(); dmc_service(0xFFFF);
+      dmc_span(1); cycles += 1; sync_dots(); dmc_service(0xFFFF);
       cycles += 1; sync_dots(); dmc_service(0xFFFF);
       cycles += 1; sync_dots(); dmc_service(0xFFFF);
       stk[S] = (uint8_t)(nmi_pc >> 8); S = (uint8_t)(S - 1);
@@ -297,12 +307,8 @@ static void nmi_fire_now(uint64_t frame, const char *site) {
       in_nmi = 0;
       /* S-NEUTRALITY: a correct NMI handler leaves S as found (HW-observed);
          never propagate emulator-side imbalance. */
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
-      cycles += 1; sync_dots(); dmc_service(0xFFFF);
+      /* RTI-EXIT: no cycles here — the lifted RTI (FA1F cycles+=6) already
+         charges the 6-cycle return. The old 6x tail double-counted (+6/NMI). */
       if (S != sS) { S = sS; }
       P = sP; }
     if (nmi_log_fn) nmi_log_fn(site, frame);
@@ -397,6 +403,7 @@ uint32_t dbg_mmc_commit = 0;
    fallback. chr[] tile memory is filled by engine glue for games that
    need it; all-zero chr[] computes no overlap (prior behavior). */
 static int spr0_cache_scan = -2;
+static int spr0_cache_x = 0;
 static uint64_t spr0_cache_wall = (uint64_t)-1;
 static uint8_t spr0_cache_key[11];
 /* harness-visible hit-accounting (NG TAS harness log line). */
@@ -438,7 +445,7 @@ static inline int sprite0_bg_opaque(int xx, int yy) {
 }
 static inline int sprite0_hit_scan(void) {
   uint8_t key[11];
-  int i, same, s;
+  int i, same, s, xx_first;
   key[0] = oam[0]; key[1] = oam[1]; key[2] = oam[2]; key[3] = oam[3];
   key[4] = reg2000; key[5] = reg2001; key[6] = scx; key[7] = scy;
   key[8] = chr0; key[9] = chr1; key[10] = mmc_ctrl;
@@ -447,7 +454,7 @@ static inline int sprite0_hit_scan(void) {
   if (same) return spr0_cache_scan;
   for (i = 0; i < 11; i++) spr0_cache_key[i] = key[i];
   spr0_cache_wall = wall_no;
-  s = -1;
+  s = -1; xx_first = 0;
   if ((reg2001 & 24) == 24) {
     uint8_t oy = oam[0];
     if (oy < 239) {
@@ -484,20 +491,20 @@ static inline int sprite0_hit_scan(void) {
             v = ((lo >> (7 - cc)) & 1) | (((hi >> (7 - cc)) & 1) << 1);
             if (!v) continue;
             if (!(reg2001 & 2) && xx < 8) continue;
-            if (sprite0_bg_opaque(xx, yy)) { s = yy; break; }
+            if (sprite0_bg_opaque(xx, yy)) { s = yy; xx_first = xx; break; }
           }
         }
       }
     }
   }
-  spr0_cache_scan = s;
+  spr0_cache_scan = s; spr0_cache_x = xx_first;
   return s;
 }
 static inline uint64_t sprite0_hit_cycle(void) {
   int s = sprite0_hit_scan();
   if (s < 0) { spr0_n_fallback++; return (uint64_t)SPRITE0_CYCLE; }
   spr0_n_computed++;
-  return (uint64_t)((((uint64_t)(s + 1) * 341u) + 2u) / 3u);
+  return (uint64_t)((((uint64_t)s * 341u) + (uint64_t)(uint16_t)spr0_cache_x) / 3u);
 }
 /* ---- DMC sample-fetch hijack (Mesen-faithful) ----
    A pending fetch hijacks the next CPU READ of any kind (Mesen CPU.cpp
@@ -519,6 +526,97 @@ static uint16_t dmc_period = 427, dmc_timer = 427;
 static uint8_t dmc_bits = 8, dmc_buf_empty = 1;
 static int dmc_need_init = 0, dmc_xfer_pending = 0;
 static uint64_t dmc_clk_prev = 0;
+static uint64_t dmc_last_4016_bus = ~(uint64_t)0;
+static uint64_t dmc_last_4017_bus = ~(uint64_t)0;
+/* ---- DMC trigger-exact completion: principled model, no calibration ----
+   Mesen completes a transfer at the first read STRICTLY after the due
+   (tt=due+1; needHalt is set during due, first hijackable read is due+1;
+   8/8 oracle eats have bus==due+1, exactly one such due per truth frame).
+   Lifted spans report non-read cycles via dmc_span(); dmc_advance records
+   recent spans and completes each due at its exact trigger with the Mesen
+   steal: trigger-even costs 3c, trigger-odd 4c, short steal inside OAM DMA.
+   Eat iff tt equals the RD-time 4016/17 bus (SKIPFIRST alias: no eat). */
+#define DSPAN_N 32
+static uint64_t dspan_s[DSPAN_N];
+static uint16_t dspan_n[DSPAN_N];
+static uint16_t dspan_m[DSPAN_N];
+static int dspan_h = 0;
+static int dspan_c = 0;
+static uint16_t dmc_span_nrmask = 0;
+/* Lift calls this right after spans holding non-read cycles, bit i set
+   means span cycle i is a write or internal cycle. All-read spans need
+   no call. */
+static inline void dmc_span(uint16_t nrmask) { dmc_span_nrmask = nrmask; }
+static inline void dspan_push(uint64_t s, uint64_t e) {
+    if (e <= s) { dmc_span_nrmask = 0; return; }
+    dspan_s[dspan_h] = s;
+    dspan_n[dspan_h] = (uint16_t)((e - s) > 65535u ? 65535u : (e - s));
+    dspan_m[dspan_h] = dmc_span_nrmask;
+    dspan_h = (dspan_h + 1) & (DSPAN_N - 1);
+    if (dspan_c < DSPAN_N) dspan_c++;
+    dmc_span_nrmask = 0;
+}
+static inline int dmc_nonread(uint64_t c) {
+    int i;
+    for (i = 0; i < dspan_c; i++) {
+        int k = (dspan_h - 1 - i) & (DSPAN_N - 1);
+        if (c >= dspan_s[k] && c < dspan_s[k] + (uint64_t)dspan_n[k]) {
+            uint64_t o = c - dspan_s[k];
+            if (o >= 16u) return 0;
+            return (int)((dspan_m[k] >> o) & 1u);
+        }
+    }
+    return 0;
+}
+static inline uint64_t dmc_trigger(uint64_t due) {
+    /* tt = first read AT-or-after due. PROBE SEMANTICS (audited
+       2026-12-07 in mesen-src): MESPC logs _cycleCount at Exec entry
+       (= insn start S, matches lifted nmi_poll sites 1:1 - every
+       anchor 0 delta); MESPAD logs _cycleCount in ControlManager
+       AFTER that cycle StartCpuCycle ticked, i.e. MESPAD = bus+1.
+       True bus = site+3 (LDA abs) = WALK16+3 = MESPAD-1. The 8/8
+       oracle eats have MESPAD == MESDUE+1, i.e. TRUE bus == due.
+       So the hijacked read is the one AT due (strictly-greater
+       in _cycleCount/MESPAD convention = at-or-after in true-bus
+       convention). F9 strictly-greater scare (MESPAD==due+1 read as
+       bus==due+1) was a convention error - buscheck 8/8 + spurcheck
+       0/4 stand, reinterpreted: eats iff true-bus == due. Our bus
+       (RD-at-site + 3) IS true-bus, our pend == MESDUE 1:1, so
+       tt = due is the Mesen-faithful rule. DO NOT refit. Charge
+       steal(tt); eat iff tt == RD-time 4016/17 bus. */
+uint64_t tt = due;
+    int g = 0;
+    while (dmc_nonread(tt) && g++ < 24) tt++;
+    return tt;
+}
+static inline unsigned dmc_steal_for(uint64_t trig) {
+    /* In-OAM short steal (kept): oracle OAM-length regression (593 OAMs)
+       shows NET +2 per mid-OAM due (1-due: 516/515; 2-dues: 517/518) -
+       lump add must equal NET to avoid window feedback (add=3 verified
+       2026-12-06 to catch edge dues -> OAM 520/521 runaways -> FIRE
+       collapse). Post runs -1/dues (known); fixed properly only by a slot-
+       sharing OAM machine (planned), not by lump. */
+    if (in_oam_dma) return 2u;
+    /* H-UNI 2026-12-07: uniform 4 (oamcost: mes due->FETCH = 4 eat or
+       not, either parity). Old {even:3,odd:4} undercharged even non-eats
+       by 1 and F1 eat+1 overcharged odd eats by 1 (f306 odd-eat step 29
+       vs oracle 28). Eat costs 4 like everything else; the bit loss
+       itself is free (halt-consume dummy). In-OAM stays 2 (slot-shared
+       NET, oracle table). */
+    (void)trig;
+    return 4u;
+}
+static inline void dmc_finish_transfer(void) {
+    dmc_buf_empty = 0; dmc_xfer_pending = 0;
+    dmc_cur_addr++; if (dmc_cur_addr == 0) dmc_cur_addr = 0x8000;
+    dmc_bytes_left--;
+    if (dmc_bytes_left == 0) {
+        if (dmc_loop) {
+            dmc_bytes_left = (uint16_t)(((uint64_t)dmc_reg4013 * 16u + 1u) & 0xFFFFu);
+            dmc_cur_addr = (uint16_t)(0xC000u | ((uint16_t)dmc_reg4012 << 6));
+        } else dmc_enabled = 0;
+    }
+}
 static inline void dmc_clock_tick(void) {
     if (--dmc_bits == 0) {
         dmc_bits = 8;
@@ -526,6 +624,7 @@ static inline void dmc_clock_tick(void) {
     }
 }
 static inline void dmc_advance(uint64_t target) {
+    dspan_push(dmc_clk_prev, target);
     int64_t toRun = (int64_t)target - (int64_t)dmc_clk_prev;
     if (toRun <= 0) { dmc_clk_prev = target; return; }
     if (dmc_need_init > 0) {
@@ -535,10 +634,10 @@ static inline void dmc_advance(uint64_t target) {
         int _wp0 = dmc_xfer_pending;
         dmc_need_init -= (int)n;
         if (dmc_need_init == 0 && dmc_buf_empty && dmc_bytes_left > 0) dmc_xfer_pending = 1;
-        if (!_wp0 && dmc_xfer_pending) { dmc_pend_cyc = _cp0 + (uint64_t)_ni0 + (uint64_t)GAME_DMC_BIAS; dmc_grid_cyc = dmc_pend_cyc; }
+        if (dmc_need_init == 0 && dmc_xfer_pending) { dmc_pend_cyc = _cp0 + (uint64_t)_ni0 + (uint64_t)GAME_DMC_BIAS; dmc_grid_cyc = dmc_pend_cyc; }
     }
-    { uint64_t t = dmc_timer;
-      { int _wp = dmc_xfer_pending; while (toRun > (int64_t)t) { toRun -= (int64_t)(t + 1); dmc_clk_prev += t + 1; int _wrap = (dmc_bits == 1); int _preP = dmc_xfer_pending; dmc_clock_tick(); if (_wrap) { dmc_grid_cyc = dmc_clk_prev; if (!_preP && dmc_xfer_pending && !_wp) { dmc_pend_cyc = dmc_grid_cyc + (uint64_t)GAME_DMC_BIAS; _wp = 1; } } t = dmc_period; } }
+{ uint64_t t = dmc_timer;
+      { int _wp = dmc_xfer_pending; while (toRun > (int64_t)t) { toRun -= (int64_t)(t + 1); dmc_clk_prev += t + 1; int _wrap = (dmc_bits == 1); int _preP = dmc_xfer_pending; dmc_clock_tick(); if (_wrap) { dmc_grid_cyc = dmc_clk_prev; if (!_preP && dmc_xfer_pending && !_wp && dmc_need_init == 0) { dmc_pend_cyc = dmc_grid_cyc + (uint64_t)GAME_DMC_BIAS; _wp = 1; } } t = dmc_period; } }
       dmc_timer = (uint16_t)(t - (uint64_t)toRun); dmc_clk_prev = target; }
 }
 static const int DMC_RATE_CYC[16] = {428,380,340,320,286,254,226,214,190,160,142,128,106,84,72,54};
@@ -555,24 +654,26 @@ static inline void dmc_service(uint16_t a) {
     if (a == 0xFFFF && GAME_DMC_SKIP_SERVICE()) return;
     if (dmc_steal_on && dmc_enabled && dmc_bytes_left > 0 && dmc_xfer_pending) {
         GAME_DMC_READ_ADJUST(a);
-        uint64_t _rc = cycles;
-        if (_rc < dmc_pend_cyc) return;
-        int _exact = ((_rc - dmc_pend_cyc) == 5u);
+        uint64_t _rc = cycles; uint64_t _tt = dmc_trigger(dmc_pend_cyc);
+        if (_rc < _tt) return;
+        int _e16 = (_tt == dmc_last_4016_bus) && ((dmc_cur_addr & 0x1Fu) != 0x16u);
+        int _e17 = (_tt == dmc_last_4017_bus) && ((dmc_cur_addr & 0x1Fu) != 0x17u);
+        /* F8 race-decoupled eat: transfer completes at first service rc>=tt (any a), but Mesen eats iff the TRIGGER was a 016/017 bus read. Eat iff tt equals the RD-time 016/017 bus. SKIPFIRST alias: no eat. */
+        int _exact = (_e16 || _e17);
+        unsigned _scAdd = dmc_steal_for(_tt); /* Mesen trigger map: even 3, odd 4; in-OAM net walk +2 (oracle: mid-OAM fetch delta 4 on even trigger, 1 shared) */
         /* OAM-DMA short steal (Mesen-validated NG model): a fetch hijacking
            one of the 256 sprite byte-reads steals 1-2c, not the usual 3-4c. */
-        unsigned _add = in_oam_dma ? (1u + (unsigned)(_rc & 1u)) : (1 + (((_rc & 1u) == 0u) ? 2 : 3)); cycles += _add; sync_dots();
-        if (_exact && GAME_DMC_FIRE_OK(a) && (a == 0x4016 || a == 0x4017)) {
-            if ((dmc_cur_addr & 0x1Fu) != (a & 0x1Fu)) { if (a == 0x4016) { if (pad_pos1 < 8) pad_pos1++; } else { if (pad_pos2 < 8) pad_pos2++; } }
-            { uint16_t _in = (uint16_t)(0x4000u | (dmc_cur_addr & 0x1Fu));
-              if (_in == 0x4016 && a != 0x4016) { if (pad_pos1 < 8) pad_pos1++; }
-              if (_in == 0x4017 && a != 0x4017) { if (pad_pos2 < 8) pad_pos2++; } } }
-        else if (_exact && a == 0x4015) { uint16_t _in = (uint16_t)(0x4000u | (dmc_cur_addr & 0x1Fu));
-            if (_in == 0x4016) { if (pad_pos1 < 8) pad_pos1++; }
-            if (_in == 0x4017) { if (pad_pos2 < 8) pad_pos2++; } }
-        dmc_buf_empty = 0; dmc_xfer_pending = 0;
-        dmc_cur_addr++; if (dmc_cur_addr == 0) dmc_cur_addr = 0x8000;
-        dmc_bytes_left--; if (dmc_bytes_left == 0) { if (dmc_loop) { dmc_bytes_left = (uint16_t)(((uint64_t)dmc_reg4013 * 16u + 1u) & 0xFFFFu); dmc_cur_addr = (uint16_t)(0xC000u | ((uint16_t)dmc_reg4012 << 6)); } else dmc_enabled = 0; }
-        sync_dots();
+        /* F1 (Mesen ground truth 8/8 eats): a same-address eat costs steal+1, not steal (dummy consumes a controller bit; even-T net +4). SKIPFIRST alias path eats nothing, adds nothing. */ 
+        int _eat = (_exact && GAME_DMC_FIRE_OK(a));
+        unsigned _add = _scAdd; /* H-UNI: eat bit is free; total 4 via steal */ /* F1: eat costs steal+1 (mes even-T net +4); EXP-NOEAT1 falsified 2026-12-07 (fires identical, walk +/-2 only) */
+
+        if (_eat) {
+            if (_e16 && pad_pos1 < 8) pad_pos1++;
+            if (_e17 && pad_pos2 < 8) pad_pos2++;
+        }
+        dmc_finish_transfer();
+        /* F9: pending already cleared above; charging now recurses safely (dense service sees no pending). */
+        cycles += _add; sync_dots();
     }
 }
 static inline void dmc_poll(void) {
@@ -588,11 +689,20 @@ static inline void dmc_apply_4015(uint8_t v) {
             dmc_enabled = 1;
             dmc_cur_addr = (uint16_t)(0xC000u | ((uint16_t)dmc_reg4012 << 6));
             dmc_bytes_left = (uint16_t)(_bytes & 0xFFFFu);
-            dmc_need_init = 0; dmc_xfer_pending = 1; dmc_pend_cyc = cycles + (uint64_t)(((cycles & 1u) == 0u) ? 2 : 3) + (uint64_t)GAME_DMC_BIAS;
+            /* Mesen-faithful enable (DeltaModulationChannel::SetEnabled/ProcessClock/Run):
+               enable arms a 2/3-cycle start delay; the transfer starts at expiry
+               only if the read buffer is empty. On a restart the old byte is still
+               buffered, so the start waits for the bit-drain wrap on the old grid
+               (never an immediate due). First enable (buffer boots empty) fires
+               +2/3 as before. */
+            dmc_need_init = (int)(((cycles & 1u) == 0u) ? 2 : 3); dmc_xfer_pending = 0;
         }
     } else { dmc_enabled = 0; dmc_bytes_left = 0; dmc_xfer_pending = 0; }
 }
 static uint8_t RD(uint16_t a) { sync_dots();
+    /* F10: record 016/017 bus cycle at READ time (bus = PC+3 for absolute reads). The completing service (sentinel or tail, rc>=tt) eats iff tt equals this bus; recording at service time loses to dense sentinels. */
+    if (a == 0x4016) dmc_last_4016_bus = cycles + 3u;
+    if (a == 0x4017) dmc_last_4017_bus = cycles + 3u;
     /* NOTE: $4016 reads do NOT auto-service here. The hijack must be
        offered post-read (post-LDA timing, anchor 2); each game's lift
        inserts explicit dmc_service(0x4016) points after its poll reads
@@ -612,9 +722,13 @@ static uint8_t RD(uint16_t a) { sync_dots();
                survives this and delete the ack scheme. */
             uint8_t v = 0;
             if (vblank_on) { v |= 0x80; }
+            { uint64_t _fc = fc_of(cycles); if ((reg2001 & 0x18) && (_fc >= sprite0_hit_cycle())) { v |= 0x40; } }
             ppu_latch = 0;
             sc_latch = 0;
             if (ppu_scan == 241 && ppu_dot == 0) { prevent_vbl = 1; }
+#if GAME_TIMEBASE == 2
+            if (vblank_on) { vbl_clear_wall = wall_of(cycles); }
+#endif
             vblank_on = 0;
             cpu_nmi = 0;
 #else
@@ -699,8 +813,8 @@ static void WR(uint16_t a, uint8_t v) { sync_dots(); dmc_poll();
         uint16_t base = (uint16_t)v << 8;
         int i;
         int _par = cycles & 1;
-        in_oam_dma = 1; for (i = 0; i < 256; i++) { oam[i] = RD(base + i); cycles += 2; dmc_advance(cycles); dmc_service(0xFFFF); } in_oam_dma = 0;
-        cycles += _par ? 1 : 2;
+        if (_par) { cycles += 1; sync_dots(); dmc_service(0xFFFF); } in_oam_dma = 1; for (i = 0; i < 256; i++) { oam[i] = RD(base + i); dmc_span(2); cycles += 2; sync_dots(); dmc_service(0xFFFF); } in_oam_dma = 0;
+        cycles += _par ? 0 : 2; sync_dots(); dmc_service(0xFFFF);
         return;
     }
     if (a == 0x4016) {
