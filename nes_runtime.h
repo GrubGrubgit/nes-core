@@ -259,14 +259,18 @@ static inline void sync_dots(void) {
              mespoll fires 4/8exact -> 2/8exact; poll-bus -1(exact) -> +1(2c late).
              Level fire at first checkpoint >= V stands (per-insn polls give
              insn-end granularity already). */
-          if (_vb && !vbl_prev && (reg2000 & 0x80)) { need_nmi = 1; }
+          if (_vb && !vbl_prev && (reg2000 & 0x80)) { cpu_nmi = 1; }
+          if (!_vb && vbl_prev) { cpu_nmi = 0; }
           if (_vb && !vbl_prev) vbl_flag_ack = 0;
           vbl_prev = _vb;
           vblank_on = _vb;
-          /* TB2 mid-vblank $2000 re-enable: same edge semantics as flat
-             sync (WR $2000 with vblank_on sets cpu_nmi). NG sets
-             GAME_2000_REENABLE 0 so this is dormant there. TB2 never
-             sets cpu_nmi on rise (positional), so no double-fire. */
+          /* NMI level invariant: cpu_nmi tracks enable-AND-vblank, and all
+             firings funnel through the single edge below. Rise-with-enable
+             is recorded here: without it the handler WR-2000-enable looks
+             like a re-enable edge and NMI fires twice per frame (BM f1801
+             fork root cause). Mid-vblank re-enable still fires via the
+             same edge. NG (REENABLE 0) unaffected: WR never sets cpu_nmi
+             there, and rise/edge firing matches the old direct set. */
           if (cpu_nmi && !cpu_nmi_prev) { need_nmi = 1; }
           cpu_nmi_prev = cpu_nmi;
           { uint64_t _w = wall_of(cycles);
