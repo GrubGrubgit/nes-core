@@ -263,6 +263,12 @@ static inline void sync_dots(void) {
           if (_vb && !vbl_prev) vbl_flag_ack = 0;
           vbl_prev = _vb;
           vblank_on = _vb;
+          /* TB2 mid-vblank $2000 re-enable: same edge semantics as flat
+             sync (WR $2000 with vblank_on sets cpu_nmi). NG sets
+             GAME_2000_REENABLE 0 so this is dormant there. TB2 never
+             sets cpu_nmi on rise (positional), so no double-fire. */
+          if (cpu_nmi && !cpu_nmi_prev) { need_nmi = 1; }
+          cpu_nmi_prev = cpu_nmi;
           { uint64_t _w = wall_of(cycles);
             if (_w != wall_no) { wall_no = _w; pad_wall = wall_no - 1;
               if (pad_sample_fn && !in_nmi) polled_pad = pad_sample_fn(wall_no);
